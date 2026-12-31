@@ -485,7 +485,7 @@ async def balance(interaction: discord.Interaction, member: discord.Member | Non
 @bot.tree.command(description="Send your coins to a member")
 @app_commands.guild_only()
 async def sendcoins(interaction: discord.Interaction, member: discord.Member,
-                    amount: app_commands.Range[int, 1, 1_000_000]):
+                    amount: app_commands.Range[int, 1, None]):
     if member.bot or member.id == interaction.user.id:
         return await deny(interaction, "Choose another member (not a bot).")
     if not transfer(str(interaction.id), interaction.guild_id,
@@ -674,7 +674,7 @@ NO_POINTS = "Not enough Play Points. Try /daily."
 @app_commands.checks.cooldown(1, 5)
 @app_commands.choices(color=[app_commands.Choice(name=c, value=c) for c in COLORS])
 async def colorgame(interaction: discord.Interaction, color: app_commands.Choice[str],
-                    bet: app_commands.Range[int, 1, 100_000] = 100):
+                    bet: app_commands.Range[int, 1, None] = 100):
     dice = random.choices(list(COLORS), k=3)
     hits = dice.count(color.value)
     # 1, 2 or 3 matches win 1x, 2x or 3x the bet, plus the bet back
@@ -683,7 +683,11 @@ async def colorgame(interaction: discord.Interaction, color: app_commands.Choice
     head = (f"**{interaction.user.display_name}** bet 🎲 **{bet:,}** points "
             f"on {COLORS[color.value]} **{color.value}**")
     await interaction.response.send_message(f"{head}\nRolling 3 dice... 🎲🎲🎲")
-    await asyncio.sleep(2)
+    for delay in (0.8, 1.0, 1.2, 1.4):
+        await asyncio.sleep(delay)
+        frame = " ".join(random.choices(list(COLORS.values()), k=3))
+        await interaction.edit_original_response(content=f"{head}\n🎲 {frame}")
+    await asyncio.sleep(1)
     end = (f"{hits}x {color.value}! You won **{bet * hits:,}** "
            f"(total back **{bet * (hits + 1):,}**) 🎉" if hits else "No match. 😢")
     await interaction.edit_original_response(
@@ -696,7 +700,7 @@ async def colorgame(interaction: discord.Interaction, color: app_commands.Choice
 @app_commands.choices(side=[app_commands.Choice(name=n, value=n)
                             for n in ("Heads", "Tails")])
 async def coinflip(interaction: discord.Interaction, side: app_commands.Choice[str],
-                   bet: app_commands.Range[int, 1, 100_000] = 100):
+                   bet: app_commands.Range[int, 1, None] = 100):
     result = random.choice(["Heads", "Tails"])
     won = result == side.value
     if not play(interaction.guild_id, interaction.user.id, bet, won, 2):
