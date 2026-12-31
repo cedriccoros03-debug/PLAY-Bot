@@ -1,0 +1,441 @@
+"""PLAY Discord Bot.
+
+Coins are redeemable for licenses and are NEVER used in random games.
+Games and Roulette are free and award no coins.
+"""
+import asyncio
+import logging
+import os
+import random
+import sqlite3
+import time
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("play")
+
+TOKEN = os.getenv("DISCORD_TOKEN")
+OWNER_ID = int(os.getenv("OWNER_ID") or 0)  # if set, only you mint/approve
+DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or os.getenv("DATA_DIR") or "."
+
+# ---------- database (everything is separated per server) ----------
+db = sqlite3.connect(os.path.join(DATA_DIR, "play.db"))
+db.row_factory = sqlite3.Row
+with db:
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS settings(
+        guild_id INTEGER PRIMARY KEY, chat_channel INTEGER,
+        announce_channel INTEGER, price INTEGER NOT NULL DEFAULT 100);
+    CREATE TABLE IF NOT EXISTS balances(
+        guild_id INTEGER, user_id INTEGER,
+        coins INTEGER NOT NULL DEFAULT 0 CHECK(coins >= 0),
+        PRIMARY KEY(guild_id, user_id));
+    CREATE TABLE IF NOT EXISTS tickets(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER,
+        user_id INTEGER, channel_id INTEGER, price INTEGER,
+        status TEXT NOT NULL DEFAULT 'open');
+    CREATE TABLE IF NOT EXISTS spins(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER,
+        user_id INTEGER, number INTEGER, color TEXT, at INTEGER);
+    """)
+
+
+def settings(guild_id):
+    with db:
+        db.execute("INSERT OR IGNORE INTO settings(guild_id) VALUES(?)", (guild_id,))
+    return db.execute("SELECT * FROM settings WHERE guild_id=?", (guild_id,)).fetchone()
+
+
+def balance_of(guild_id, user_id):
+    row = db.execute("SELECT coins FROM balances WHERE guild_id=? AND user_id=?",
+                     (guild_id, user_id)).fetchone()
+    return row["coins"] if row else 0
+
+
+def add_coins(guild_id, user_id, amount):
+    """Call inside `with db:`."""
+    db.execute("INSERT OR IGNORE INTO balances(guild_id,user_id) VALUES(?,?)",
+               (guild_id, user_id))
+    db.execute("UPDATE balances SET coins=coins+? WHERE guild_id=? AND user_id=?",
+               (amount, guild_id, user_id))
+
+
+def finish_ticket(ticket, status, refund):
+    """Close an open ticket once; optionally refund. Returns True if changed."""
+    with db:
+        changed = db.execute(
+            "UPDATE tickets SET status=? WHERE id=? AND status='open'",
+            (status, ticket["id"])).rowcount
+        if changed and refund:
+            add_coins(ticket["guild_id"], ticket["user_id"], ticket["price"])
+    return bool(changed)
+
+
+def ticket_for(channel_id):
+    return db.execute("SELECT * FROM tickets WHERE channel_id=?",
+                      (channel_id,)).fetchone()
+
+
+def is_admin(user):
+    if OWNER_ID:
+        return user.id == OWNER_ID
+    return user.guild_permissions.manage_guild
+
+
+async def deny(interaction, text="Only an admin can do that."):
+    await interaction.response.send_message(text, ephemeral=True)
+
+
+# ---------- ticket buttons (keep working after restarts) ----------
+class KeyModal(discord.ui.Modal, title="Approve redemption"):
+    key = discord.ui.TextInput(label="License key to deliver", max_length=500)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        ticket = ticket_for(interaction.channel_id)
+        if not ticket or not is_admin(interaction.user):
+            return await deny(interaction)
+        if not finish_ticket(ticket, "processing", refund=False):
+            return await deny(interaction, "This ticket is already handled.")
+        try:
+            await interaction.response.send_message(
+                f"✅ Approved, <@{ticket['user_id']}>. Your license key:\n"
+                f"||{discord.utils.escape_markdown(self.key.value)}||\n"
+                "Save it before the ticket is closed.")
+        except discord.HTTPException:
+            with db:  # delivery failed, so reopen
+                db.execute("UPDATE tickets SET status='open' WHERE id=?", (ticket["id"],))
+            raise
+        with db:
+            db.execute("UPDATE tickets SET status='approved' WHERE id=?", (ticket["id"],))
+
+
+class TicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.success,
+                       custom_id="play:approve")
+    async def approve(self, interaction: discord.Interaction, _):
+        if not is_admin(interaction.user):
+            return await deny(interaction)
+        await interaction.response.send_modal(KeyModal())
+
+    @discord.ui.button(label="Reject + refund", style=discord.ButtonStyle.danger,
+                       custom_id="play:reject")
+    async def reject(self, interaction: discord.Interaction, _):
+        ticket = ticket_for(interaction.channel_id)
+        if not ticket or not is_admin(interaction.user):
+            return await deny(interaction)
+        if not finish_ticket(ticket, "rejected", refund=True):
+            return await deny(interaction, "This ticket is already handled.")
+        await interaction.response.send_message(
+            f"❌ Rejected. {ticket['price']} coins refunded to <@{ticket['user_id']}>.")
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.secondary,
+                       custom_id="play:close")
+    async def close(self, interaction: discord.Interaction, _):
+        if not is_admin(interaction.user):
+            return await deny(interaction)
+        ticket = ticket_for(interaction.channel_id)
+        if ticket and ticket["status"] in ("open", "processing"):
+            return await deny(interaction, "Approve or reject it first.")
+        await interaction.response.send_message("Closing…")
+        await interaction.channel.delete()
+
+
+# ---------- bot ----------
+class Play(commands.Bot):
+    async def setup_hook(self):
+        with db:  # recover from a restart in the middle of an action
+            db.execute("UPDATE tickets SET status='open' WHERE status='processing'")
+        for t in db.execute("SELECT * FROM tickets WHERE channel_id IS NULL "
+                            "AND status='open'").fetchall():
+            finish_ticket(t, "failed", refund=True)
+        self.add_view(TicketView())
+        await self.tree.sync()
+
+
+intents = discord.Intents.default()
+intents.message_content = True  # enable in the Developer Portal too
+bot = Play(command_prefix="!", intents=intents,
+           allowed_mentions=discord.AllowedMentions(everyone=False, roles=False))
+
+
+@bot.event
+async def on_ready():
+    log.info("Logged in as %s in %d servers", bot.user, len(bot.guilds))
+
+
+# ---------- public automatic chat ----------
+REPLIES = [
+    (("hello", "hi", "hey"), ["Hey {u}! 👋", "Hello {u}, ready to PLAY?"]),
+    (("game", "play"), ["Try /game or /roulette, {u}! 🎮"]),
+    (("coin", "coins", "balance"), ["Use /balance to see your coins, {u}."]),
+    (("license", "redeem", "key"), ["Use /redeem to open a private ticket, {u}."]),
+    (("bye", "goodnight"), ["See you, {u}! 👋"]),
+    (("thanks", "thank"), ["You're welcome, {u}! 😊"]),
+]
+FALLBACK = ["Nice one, {u}! 😄", "Tell us more, {u}.", "What does everyone else think?"]
+last_reply = {}
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+    if message.channel.id != settings(message.guild.id)["chat_channel"]:
+        return
+    now = time.monotonic()
+    if now - last_reply.get(message.channel.id, 0) < 8:
+        return
+    last_reply[message.channel.id] = now
+    words = {w.strip(".,!?") for w in message.content.lower().split()}
+    options = next((r for keys, r in REPLIES if words & set(keys)), FALLBACK)
+    await message.channel.send(random.choice(options).format(u=message.author.display_name))
+
+
+# ---------- admin setup ----------
+def setting_command(name, column, label):
+    @bot.tree.command(name=name, description=f"Admin: set the {label} channel")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    async def command(interaction: discord.Interaction, channel: discord.TextChannel):
+        if not interaction.user.guild_permissions.manage_guild:
+            return await deny(interaction)
+        settings(interaction.guild_id)
+        with db:
+            db.execute(f"UPDATE settings SET {column}=? WHERE guild_id=?",
+                       (channel.id, interaction.guild_id))
+        await interaction.response.send_message(
+            f"{label.title()} channel: {channel.mention}", ephemeral=True)
+
+
+setting_command("setchat", "chat_channel", "chat")
+setting_command("setannounce", "announce_channel", "announcement")
+
+
+@bot.tree.command(description="Admin: set the license price in coins")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def setprice(interaction: discord.Interaction,
+                   coins: app_commands.Range[int, 1, 1_000_000]):
+    if not is_admin(interaction.user):
+        return await deny(interaction)
+    settings(interaction.guild_id)
+    with db:
+        db.execute("UPDATE settings SET price=? WHERE guild_id=?",
+                   (coins, interaction.guild_id))
+    await interaction.response.send_message(f"License price: {coins} coins.")
+
+
+# ---------- coins ----------
+@bot.tree.command(description="Show a coin balance")
+@app_commands.guild_only()
+async def balance(interaction: discord.Interaction, member: discord.Member | None = None):
+    member = member or interaction.user
+    if member != interaction.user and not is_admin(interaction.user):
+        return await deny(interaction, "You can only view your own balance.")
+    await interaction.response.send_message(
+        f"💰 {member.display_name}: {balance_of(interaction.guild_id, member.id)} coins",
+        ephemeral=True)
+
+
+@bot.tree.command(description="Send your coins to a member")
+@app_commands.guild_only()
+async def sendcoins(interaction: discord.Interaction, member: discord.Member,
+                    amount: app_commands.Range[int, 1, 1_000_000]):
+    if member.bot or member.id == interaction.user.id:
+        return await deny(interaction, "Choose another member (not a bot).")
+    with db:
+        paid = db.execute(
+            "UPDATE balances SET coins=coins-? WHERE guild_id=? AND user_id=? AND coins>=?",
+            (amount, interaction.guild_id, interaction.user.id, amount)).rowcount
+        if paid:
+            add_coins(interaction.guild_id, member.id, amount)
+    if not paid:
+        return await deny(interaction, "You don't have enough coins.")
+    await interaction.response.send_message(
+        f"💸 {interaction.user.mention} sent {amount} coins to {member.mention}.")
+
+
+@bot.tree.command(description="Admin: give coins to a member")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def addcoins(interaction: discord.Interaction, member: discord.Member,
+                   amount: app_commands.Range[int, 1, 1_000_000]):
+    if not is_admin(interaction.user):
+        return await deny(interaction)
+    if member.bot:
+        return await deny(interaction, "Bots can't hold coins.")
+    with db:
+        add_coins(interaction.guild_id, member.id, amount)
+    await interaction.response.send_message(f"Added {amount} coins to {member.mention}.")
+
+
+# ---------- private redemption tickets ----------
+@bot.tree.command(description="Redeem coins for a license (admin approval)")
+@app_commands.guild_only()
+async def redeem(interaction: discord.Interaction):
+    guild, user = interaction.guild, interaction.user
+    price = settings(guild.id)["price"]
+    await interaction.response.defer(ephemeral=True)
+    with db:
+        pending = db.execute(
+            "SELECT 1 FROM tickets WHERE guild_id=? AND user_id=? "
+            "AND status IN ('open','processing')", (guild.id, user.id)).fetchone()
+        paid = 0 if pending else db.execute(
+            "UPDATE balances SET coins=coins-? WHERE guild_id=? AND user_id=? AND coins>=?",
+            (price, guild.id, user.id, price)).rowcount
+        if paid:
+            ticket_id = db.execute(
+                "INSERT INTO tickets(guild_id,user_id,price) VALUES(?,?,?)",
+                (guild.id, user.id, price)).lastrowid
+    if pending:
+        return await interaction.followup.send("You already have a pending ticket.")
+    if not paid:
+        return await interaction.followup.send(f"You need {price} coins.")
+
+    allow = discord.PermissionOverwrite(
+        view_channel=True, send_messages=True, read_message_history=True)
+    overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                  guild.me: allow, user: allow}
+    if OWNER_ID:
+        owner = guild.get_member(OWNER_ID)
+        if not owner:
+            try:
+                owner = await guild.fetch_member(OWNER_ID)
+            except discord.HTTPException:
+                owner = None
+        if owner:
+            overwrites[owner] = allow
+    else:
+        for role in guild.roles:
+            if role.permissions.manage_guild and not role.managed:
+                overwrites[role] = allow
+    ticket = db.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+    try:
+        channel = await guild.create_text_channel(
+            f"license-{ticket_id}", overwrites=overwrites)
+        with db:
+            db.execute("UPDATE tickets SET channel_id=? WHERE id=?", (channel.id, ticket_id))
+        await channel.send(
+            f"{user.mention} redemption #{ticket_id}: {price} coins on hold. "
+            "Waiting for admin approval.", view=TicketView())
+    except discord.HTTPException:
+        log.exception("Ticket creation failed")
+        finish_ticket(ticket, "failed", refund=True)
+        return await interaction.followup.send(
+            "I couldn't create the ticket. Coins refunded. "
+            "An admin should check my Manage Channels permission.")
+    await interaction.followup.send(f"Ticket created: {channel.mention}")
+
+
+@bot.event
+async def on_guild_channel_delete(channel):
+    ticket = ticket_for(channel.id)
+    if ticket:  # refunds only if it was still waiting
+        finish_ticket(ticket, "deleted", refund=True)
+
+
+# ---------- free games (no coins) ----------
+class JoinView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.players = set()
+
+    @discord.ui.button(label="Join (free)", style=discord.ButtonStyle.primary)
+    async def join(self, interaction: discord.Interaction, _):
+        self.players.add(interaction.user.id)
+        await interaction.response.send_message("You're in!", ephemeral=True)
+
+
+@bot.tree.command(description="Admin: start a free public draw (no prizes in coins)")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.cooldown(1, 45)
+async def game(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.manage_guild:
+        return await deny(interaction)
+    channel = (interaction.guild.get_channel(
+        settings(interaction.guild_id)["announce_channel"] or 0) or interaction.channel)
+    await interaction.response.defer(ephemeral=True)
+    view = JoinView()
+    msg = await channel.send("🎮 **Free Lucky Draw!** Join within 30 seconds.", view=view)
+    await interaction.followup.send(f"Game started in {channel.mention}.")
+    await asyncio.sleep(30)
+    view.stop()
+    result = (f"🏆 Winner: <@{random.choice(list(view.players))}> (just for fun!)"
+              if view.players else "Nobody joined this round.")
+    await msg.edit(content="🎮 Lucky Draw closed.", view=None)
+    await channel.send(result)
+
+
+RED = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+
+
+def color_of(n):
+    return "🟢" if n == 0 else "🔴" if n in RED else "⚫"
+
+
+@bot.tree.command(description="Entertainment roulette: free, no coins or prizes")
+@app_commands.guild_only()
+@app_commands.checks.cooldown(1, 10)
+async def roulette(interaction: discord.Interaction):
+    await interaction.response.send_message("🎡 Spinning…")
+    for delay in (0.8, 1.0, 1.2, 1.5):
+        await asyncio.sleep(delay)
+        sample = [random.randint(0, 36) for _ in range(5)]
+        strip = " ".join(f"{color_of(n)}{n}" for n in sample)
+        await interaction.edit_original_response(content=f"🎡 {strip}")
+    n = random.randint(0, 36)
+    with db:
+        db.execute("INSERT INTO spins(guild_id,user_id,number,color,at) VALUES(?,?,?,?,?)",
+                   (interaction.guild_id, interaction.user.id, n, color_of(n), int(time.time())))
+    await interaction.edit_original_response(
+        content=f"🎯 {interaction.user.mention} spun **{color_of(n)} {n}**")
+
+
+@bot.tree.command(description="Last 10 roulette spins in this server")
+@app_commands.guild_only()
+async def history(interaction: discord.Interaction):
+    rows = db.execute("SELECT * FROM spins WHERE guild_id=? ORDER BY id DESC LIMIT 10",
+                      (interaction.guild_id,)).fetchall()
+    text = "\n".join(f"{r['color']} **{r['number']}** <@{r['user_id']}> <t:{r['at']}:R>"
+                     for r in rows) or "No spins yet."
+    await interaction.response.send_message(
+        text, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.tree.command(description="Admin: post a public announcement")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def announce(interaction: discord.Interaction, message: str):
+    if not interaction.user.guild_permissions.manage_guild:
+        return await deny(interaction)
+    channel = interaction.guild.get_channel(
+        settings(interaction.guild_id)["announce_channel"] or 0)
+    if not channel:
+        return await deny(interaction, "Run /setannounce first.")
+    await interaction.response.defer(ephemeral=True)
+    await channel.send(f"📢 {message[:1900]}")
+    await interaction.followup.send("Posted.")
+
+
+@bot.tree.error
+async def on_error(interaction: discord.Interaction, error):
+    if isinstance(error, app_commands.CommandOnCooldown):
+        text = f"Wait {error.retry_after:.0f}s and try again."
+    else:
+        log.error("Command failed", exc_info=error)
+        text = "Something went wrong. Check my channel permissions."
+    send = (interaction.followup.send if interaction.response.is_done()
+            else interaction.response.send_message)
+    await send(text, ephemeral=True)
+
+
+if not TOKEN:
+    raise SystemExit("Set the DISCORD_TOKEN variable in Railway.")
+bot.run(TOKEN, log_handler=None)
