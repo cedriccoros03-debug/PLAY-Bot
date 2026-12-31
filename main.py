@@ -72,6 +72,43 @@ if "autochat" not in [c[1] for c in db.execute("PRAGMA table_info(settings)")]:
     with db:
         db.execute("ALTER TABLE settings ADD COLUMN autochat INTEGER NOT NULL DEFAULT 1")
 
+# ---------- play points (for fun only, never linked to coins) ----------
+with db:
+    db.execute("CREATE TABLE IF NOT EXISTS fun(guild_id INTEGER, user_id INTEGER, "
+               "points INTEGER NOT NULL DEFAULT 1000 CHECK(points >= 0), "
+               "daily INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild_id, user_id))")
+
+
+def points_row(guild_id, user_id):
+    with db:
+        db.execute("INSERT OR IGNORE INTO fun(guild_id,user_id) VALUES(?,?)",
+                   (guild_id, user_id))
+    return db.execute("SELECT * FROM fun WHERE guild_id=? AND user_id=?",
+                      (guild_id, user_id)).fetchone()
+
+
+def play(guild_id, user_id, bet, won, multiplier):
+    """Settle a points bet. Returns False if not enough points."""
+    if points_row(guild_id, user_id)["points"] < bet:
+        return False
+    change = bet * (multiplier - 1) if won else -bet
+    with db:
+        db.execute("UPDATE fun SET points=points+? WHERE guild_id=? AND user_id=?",
+                   (change, guild_id, user_id))
+    return True
+
+
+def claim_daily(guild_id, user_id, now):
+    """Returns 0 if claimed, else seconds left."""
+    wait = points_row(guild_id, user_id)["daily"] + 86400 - now
+    if wait > 0:
+        return wait
+    with db:
+        db.execute("UPDATE fun SET points=points+1000, daily=? "
+                   "WHERE guild_id=? AND user_id=?", (now, guild_id, user_id))
+    return 0
+# ---------- end play points ----------
+
 # ---------- money ----------
 if "origin_id" not in [c[1] for c in db.execute("PRAGMA table_info(tickets)")]:
     with db:
@@ -312,8 +349,9 @@ async def on_message(message: discord.Message):
     if message.author.bot or not message.guild or not message.content.strip():
         return
     config = settings(message.guild.id)
-    if (not config["autochat"] or message.channel.id != config["chat_channel"]
-            or ticket_for(message.channel.id)):
+    mentioned = bot.user in message.mentions  # works in any channel
+    auto = config["autochat"] and message.channel.id == config["chat_channel"]
+    if not (mentioned or auto) or ticket_for(message.channel.id):
         return
     now = time.monotonic()
     if now - last_reply.get(message.channel.id, 0) < 8:
@@ -322,6 +360,8 @@ async def on_message(message: discord.Message):
     async with message.channel.typing():
         reply = await ask_ai(message.guild.id, message.channel.id,
                              message.author.display_name, message.clean_content)
+    if not reply and mentioned:
+        reply = "AI chat is unavailable right now. Try again later."
     if reply:
         await message.channel.send(reply, allowed_mentions=discord.AllowedMentions.none())
 
@@ -546,22 +586,34 @@ def color_of(n):
     return "🟢" if n == 0 else "🔴" if n in RED else "⚫"
 
 
-@bot.tree.command(description="Entertainment roulette: free, no coins or prizes")
+SPIN_COST = 1_000  # Play Points
+PRIZES = [0, 1, 100, 500, 10_000]  # 0 = no prize
+ODDS = [13, 60, 20, 5, 2]  # percent
+
+
+@bot.tree.command(description="Prize roulette: 1,000 Play Points per spin (no real value)")
 @app_commands.guild_only()
 @app_commands.checks.cooldown(1, 10)
 async def roulette(interaction: discord.Interaction):
-    await interaction.response.send_message("🎡 Spinning…")
+    prize = random.choices(PRIZES, weights=ODDS)[0]
+    # settle first: take the cost, then add the prize
+    if points_row(interaction.guild_id, interaction.user.id)["points"] < SPIN_COST:
+        return await deny(interaction, NO_POINTS)
+    with db:
+        db.execute("UPDATE fun SET points=points-?+? WHERE guild_id=? AND user_id=?",
+                   (SPIN_COST, prize, interaction.guild_id, interaction.user.id))
+        db.execute("INSERT INTO spins(guild_id,user_id,number,color,at) VALUES(?,?,?,?,?)",
+                   (interaction.guild_id, interaction.user.id, prize, "🎁", int(time.time())))
+    head = (f"**{interaction.user.display_name}** paid 🎲 **{SPIN_COST:,}** points "
+            "to spin the roulette")
+    await interaction.response.send_message(f"{head}\n🎡 Spinning…")
     for delay in (0.8, 1.0, 1.2, 1.5):
         await asyncio.sleep(delay)
-        sample = [random.randint(0, 36) for _ in range(5)]
-        strip = " ".join(f"{color_of(n)}{n}" for n in sample)
-        await interaction.edit_original_response(content=f"🎡 {strip}")
-    n = random.randint(0, 36)
-    with db:
-        db.execute("INSERT INTO spins(guild_id,user_id,number,color,at) VALUES(?,?,?,?,?)",
-                   (interaction.guild_id, interaction.user.id, n, color_of(n), int(time.time())))
+        strip = " | ".join(f"{p:,}" for p in random.sample(PRIZES, len(PRIZES)))
+        await interaction.edit_original_response(content=f"{head}\n🎡 {strip}")
     await interaction.edit_original_response(
-        content=f"🎯 {interaction.user.mention} spun **{color_of(n)} {n}**")
+        content=f"{head}\n🎯 " + (f"You got **{prize:,}** Play Points!"
+                                    if prize else "No prize this time. 😢"))
 
 
 @bot.tree.command(description="Last 10 roulette spins in this server")
@@ -575,28 +627,70 @@ async def history(interaction: discord.Interaction):
         text, allowed_mentions=discord.AllowedMentions.none())
 
 
-COLORS = {"Red": "🔴", "Blue": "🔵", "Green": "🟢", "Yellow": "🟡"}
+COLORS = {"Red": "🔴", "Blue": "🔵", "Green": "🟢", "Yellow": "🟡",
+          "White": "⚪", "Purple": "🟣"}
 
 
-@bot.tree.command(description="Free Color Game: no coins or prizes")
+NO_POINTS = "Not enough Play Points. Try /daily."
+
+
+@bot.tree.command(description="Color Game for fun (Play Points, no real value)")
 @app_commands.guild_only()
 @app_commands.checks.cooldown(1, 5)
 @app_commands.choices(color=[app_commands.Choice(name=c, value=c) for c in COLORS])
-async def colorgame(interaction: discord.Interaction, color: app_commands.Choice[str]):
-    result = random.choice(list(COLORS))
-    outcome = "Match! 🎉" if result == color.value else "No match."
-    await interaction.response.send_message(
-        f"{interaction.user.mention} picked {color.value}. "
-        f"Result: {COLORS[result]} {result}. {outcome}")
+async def colorgame(interaction: discord.Interaction, color: app_commands.Choice[str],
+                    bet: app_commands.Range[int, 1, 100_000] = 100):
+    dice = random.choices(list(COLORS), k=3)
+    hits = dice.count(color.value)
+    # 1, 2 or 3 matches win 1x, 2x or 3x the bet, plus the bet back
+    if not play(interaction.guild_id, interaction.user.id, bet, hits > 0, hits + 1):
+        return await deny(interaction, NO_POINTS)
+    head = (f"**{interaction.user.display_name}** bet 🎲 **{bet:,}** points "
+            f"on {COLORS[color.value]} **{color.value}**")
+    await interaction.response.send_message(f"{head}\nRolling 3 dice... 🎲🎲🎲")
+    await asyncio.sleep(2)
+    end = (f"{hits}x {color.value}! You won **{bet * hits:,}** "
+           f"(total back **{bet * (hits + 1):,}**) 🎉" if hits else "No match. 😢")
+    await interaction.edit_original_response(
+        content=f"{head}\n{' '.join(COLORS[d] for d in dice)}\n{end}")
 
 
-@bot.tree.command(description="Free Coin Flip: no coins or prizes")
+@bot.tree.command(description="Coin Flip for fun (Play Points, no real value)")
 @app_commands.guild_only()
 @app_commands.checks.cooldown(1, 5)
-async def coinflip(interaction: discord.Interaction):
-    side = random.choice(["Heads", "Tails"])
+@app_commands.choices(side=[app_commands.Choice(name=n, value=n)
+                            for n in ("Heads", "Tails")])
+async def coinflip(interaction: discord.Interaction, side: app_commands.Choice[str],
+                   bet: app_commands.Range[int, 1, 100_000] = 100):
+    result = random.choice(["Heads", "Tails"])
+    won = result == side.value
+    if not play(interaction.guild_id, interaction.user.id, bet, won, 2):
+        return await deny(interaction, NO_POINTS)
+    head = (f"**{interaction.user.display_name}** bet 🎲 **{bet:,}** points "
+            f"and chose **{side.value.lower()}**")
+    await interaction.response.send_message(f"{head}\nThe coin spins... 🪙")
+    await asyncio.sleep(2)
+    end = f"you won **{bet * 2:,}**!! 🎉" if won else "you lost. 😢"
+    await interaction.edit_original_response(
+        content=f"{head}\nThe coin landed on **{result}**... and {end}")
+
+
+@bot.tree.command(description="Your Play Points (for fun only)")
+@app_commands.guild_only()
+async def points(interaction: discord.Interaction):
+    have = points_row(interaction.guild_id, interaction.user.id)["points"]
     await interaction.response.send_message(
-        f"🪙 {interaction.user.mention} flipped **{side}**.")
+        f"🎲 | **{interaction.user.display_name}**, you currently have "
+        f"**{have:,}** Play Points!")
+
+
+@bot.tree.command(description="Claim 1,000 free Play Points every 24 hours")
+@app_commands.guild_only()
+async def daily(interaction: discord.Interaction):
+    wait = claim_daily(interaction.guild_id, interaction.user.id, int(time.time()))
+    await interaction.response.send_message(
+        f"Come back <t:{int(time.time()) + wait}:R>." if wait
+        else "🎁 You got 1,000 Play Points!", ephemeral=True)
 
 
 @bot.tree.command(description="Admin: post a public announcement")
