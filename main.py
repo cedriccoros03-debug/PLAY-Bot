@@ -1,7 +1,7 @@
 """PLAY Discord Bot.
 
 Coins are redeemable for licenses and are NEVER used in random games.
-Start: 1,000 coins once per member per server. 7 Days License: 30,000 coins.
+Start: 1,000 coins once per member per server. 7 Days Key: 19,000 coins.
 All games are free and never touch coins.
 """
 import asyncio
@@ -35,7 +35,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 ai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 START_COINS = 1_000
-LICENSE_PRICE = 30_000  # 7 Days License
+LICENSE_PRICE = 19_000  # 7 Days Key
 
 # ---------- database (everything is separated per server) ----------
 db = sqlite3.connect(DATABASE_PATH)
@@ -109,6 +109,16 @@ def claim_daily(guild_id, user_id, now):
     return 0
 # ---------- end play points ----------
 
+if "ticket_category" not in [c[1] for c in db.execute("PRAGMA table_info(settings)")]:
+    with db:
+        db.execute("ALTER TABLE settings ADD COLUMN ticket_category INTEGER")
+
+for table, column in (("balances", "golden INTEGER NOT NULL DEFAULT 0"),
+                      ("tickets", "golden INTEGER NOT NULL DEFAULT 0")):
+    if "golden" not in [c[1] for c in db.execute(f"PRAGMA table_info({table})")]:
+        with db:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+
 # ---------- money ----------
 if "origin_id" not in [c[1] for c in db.execute("PRAGMA table_info(tickets)")]:
     with db:
@@ -161,6 +171,15 @@ def grant(ref, guild_id, user_id, amount):
         return record(ref, guild_id, user_id, amount, "admin_add")
 
 
+# give back coins for unused Golden Tickets from the previous version
+with db:
+    for row in db.execute("SELECT * FROM balances WHERE golden > 0").fetchall():
+        db.execute("UPDATE balances SET golden=0, coins=coins+? "
+                   "WHERE guild_id=? AND user_id=?",
+                   (19_000 * row["golden"], row["guild_id"], row["user_id"]))
+    db.execute("UPDATE tickets SET price=19000, golden=0 WHERE golden=1")
+
+
 def open_ticket(guild_id, user_id, origin_id):
     """Returns (ticket_id, None) or (None, reason)."""
     with db:
@@ -206,7 +225,7 @@ async def deny(interaction, text="Only an admin can do that."):
 
 
 async def publish(ticket, text):
-    """Public transaction notice. Never pass a license key here."""
+    """Public transaction notice. Never pass a key here."""
     channel_id = settings(ticket["guild_id"])["announce_channel"] or ticket["origin_id"]
     channel = bot.get_channel(channel_id or 0)
     if channel:
@@ -222,7 +241,7 @@ def refund_text(ticket):
 
 # ---------- ticket buttons (keep working after restarts) ----------
 class KeyModal(discord.ui.Modal, title="Approve redemption"):
-    key = discord.ui.TextInput(label="License key to deliver", max_length=500)
+    key = discord.ui.TextInput(label="7 Days Key to send", max_length=500)
 
     async def on_submit(self, interaction: discord.Interaction):
         ticket = ticket_for(interaction.channel_id)
@@ -232,7 +251,7 @@ class KeyModal(discord.ui.Modal, title="Approve redemption"):
             return await deny(interaction, "This ticket is already handled.")
         try:
             await interaction.response.send_message(
-                f"✅ Approved, <@{ticket['user_id']}>. Your license key:\n"
+                f"✅ Approved, <@{ticket['user_id']}>. Your 7 Days Key:\n"
                 f"||{discord.utils.escape_markdown(self.key.value)}||\n"
                 "Save it before the ticket is closed.")
         except discord.HTTPException:
@@ -242,7 +261,7 @@ class KeyModal(discord.ui.Modal, title="Approve redemption"):
         with db:
             db.execute("UPDATE tickets SET status='approved' WHERE id=?", (ticket["id"],))
         await publish(ticket, f"✅ Redemption #{ticket['id']} approved for "
-                              f"<@{ticket['user_id']}> (7 Days License).")
+                              f"<@{ticket['user_id']}> (7 Days Key).")
 
 
 class TicketView(discord.ui.View):
@@ -313,7 +332,7 @@ async def on_ready():
 # ---------- AI chat ----------
 SYSTEM = ("You are PLAY BOT, a friendly Discord community bot. Reply in the user's "
           "language: Filipino, English or Taglish. Be natural and brief (under 120 "
-          "words). You cannot change coins, approve redemptions or give license keys; "
+          "words). You cannot change coins, approve redemptions or give keys; "
           "point members to /balance or /redeem.")
 # memory only, separated per (server, channel); cleared on restart
 chat_memory = collections.defaultdict(lambda: collections.deque(maxlen=12))
@@ -397,6 +416,21 @@ async def autochat(interaction: discord.Interaction, enabled: bool):
         "It replies only in the /setchat channel.", ephemeral=True)
 
 
+@bot.tree.command(description="Admin: choose the category for redemption tickets")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def setcategory(interaction: discord.Interaction,
+                      category: discord.CategoryChannel):
+    if not interaction.user.guild_permissions.manage_guild:
+        return await deny(interaction)
+    settings(interaction.guild_id)
+    with db:
+        db.execute("UPDATE settings SET ticket_category=? WHERE guild_id=?",
+                   (category.id, interaction.guild_id))
+    await interaction.response.send_message(
+        f"Tickets will be created in **{category.name}**.", ephemeral=True)
+
+
 # ---------- welcome ----------
 @bot.event
 async def on_member_join(member: discord.Member):
@@ -445,8 +479,7 @@ async def balance(interaction: discord.Interaction, member: discord.Member | Non
     if member.bot:
         return await deny(interaction, "Bots don't have coins.")
     await interaction.response.send_message(
-        f"💰 {member.display_name}: {balance_of(interaction.guild_id, member.id):,} coins",
-        ephemeral=True)
+        f"💰 {member.display_name}: {balance_of(interaction.guild_id, member.id):,} coins")
 
 
 @bot.tree.command(description="Send your coins to a member")
@@ -491,7 +524,7 @@ async def leaderboard(interaction: discord.Interaction):
 
 
 # ---------- private redemption tickets ----------
-@bot.tree.command(description="Redeem 30,000 coins for a 7 Days License")
+@bot.tree.command(description="Redeem 19,000 coins for a 7 Days Key")
 @app_commands.guild_only()
 async def redeem(interaction: discord.Interaction):
     guild, user = interaction.guild, interaction.user
@@ -519,12 +552,14 @@ async def redeem(interaction: discord.Interaction):
                 overwrites[role] = allow
     ticket = db.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
     try:
+        category = guild.get_channel(settings(guild.id)["ticket_category"] or 0)
         channel = await guild.create_text_channel(
-            f"license-{ticket_id}", overwrites=overwrites)
+            f"7days-key-{ticket_id}", overwrites=overwrites,
+            category=category)
         with db:
             db.execute("UPDATE tickets SET channel_id=? WHERE id=?", (channel.id, ticket_id))
         await channel.send(
-            f"{user.mention} redemption #{ticket_id} (7 Days License): "
+            f"{user.mention} redemption #{ticket_id} (7 Days Key): "
             f"{LICENSE_PRICE:,} coins deducted. Waiting for admin approval.", view=TicketView())
     except discord.HTTPException:
         log.exception("Ticket creation failed")
